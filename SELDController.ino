@@ -88,6 +88,8 @@
 //V4.2.3.12 リファクタリング(動作変更なし) EEPROM設定をテーブル化、設定ビット/電文位置/ピンを定数化、read_Break・keyboard_control・string_Analysisを関数分割、Stringを文字配列に置換、read_Breakのデバッグ表示の範囲外書込とSIMPLE構成のビルドエラーを修正
 //V4.2.3.13 ブレーキポテンショのN位置とEB位置の大小を問わず動作するよう修正(N>EBでも可。ポテンショの+とGNDを逆に接続可能)。N位置とEB位置が同値のときの0除算も回避
 //V4.2.3.14 ME38/49の抜取保ち位置での抜取(接点不使用時)に対応
+//V4.2.3.15 調査用: DEBUG_MC を有効にするとマスコン/ブレーキノッチ変化をUSBシリアルへ出力(既定は無効・動作変更なし)
+//V4.2.3.16 BVE起動時にBVE側の力行/抑速ノッチが手元と異なる(H5等)場合の修正。自動ノッチ合わせ(078=1,2)時、起動後の最初の電文とマスコンノッチ数(WR 072)受信時に1回だけBVEのマスコンノッチを取り込む
 
 // ------------------------------------------------
 // バージョン情報の定義
@@ -95,7 +97,7 @@
 #define VERSION_MAJOR 4
 #define VERSION_MINOR 2
 #define VERSION_PATCH 3
-#define VERSION_BUILD 14
+#define VERSION_BUILD 16
 
 /*set_InputFlip //074
   1bit:警報持続 0:A接点 1:B接点
@@ -127,6 +129,9 @@
 
 //↓デバッグのコメント(//)を解除するとシリアルモニタでデバッグできます
 //#define DEBUG
+
+//↓のコメント(//)を解除すると、マスコン/ブレーキノッチ変化とIO状態をUSBシリアルへ出力します(調査用)
+//#define DEBUG_MC
 
 // ================================================
 // ピン・デバイス定義
@@ -274,6 +279,8 @@ constexpr uint8_t MSG_LAMP_SAP = 17;    //直通ランプ
 constexpr uint8_t MSG_LAMP_DYN = 18;    //電制ランプ
 constexpr uint8_t MSG_EB = 36;          //非常
 constexpr uint8_t MSG_DIR = 44;         //レバーサ F/B/N
+constexpr uint8_t MSG_POWER_PREFIX = 45;  //力行ノッチ接頭 N/P/H
+constexpr uint8_t MSG_POWER_DIGIT = 46;   //力行ノッチ段数(1桁)
 constexpr uint8_t MSG_NOTCH_MARK = 47;  //'B':ブレーキノッチ情報あり
 constexpr uint8_t MSG_NOTCH_BRK = 48;   //ブレーキノッチ(16進3桁)
 constexpr uint8_t MSG_BC = 55;          //BC圧(3桁)
@@ -405,6 +412,9 @@ String strbve = strbve0;
 String str = strbve0;
 String str_latch = str;
 
+bool flgSyncMascon = true;       //BVEのマスコンノッチを取り込む要求(起動後の最初の電文、WR 072受信時に1回だけ)
+bool notch_mc_sync_req = false;  //取り込み値の反映要求(sendMasconKeys()で消費)
+int8_t notch_mc_sync_value = 0;  //BVEのマスコンノッチ(力行:+ 抑速:-)
 bool flgFirstSend = false;  //078自動ノッチ合わせモード2のときに使用、004を受信時にtrue
 int16_t bve_current = 0;
 
@@ -804,6 +814,9 @@ String set_Settings(uint8_t device, uint16_t num) {
         flgFirstSend = true;
       }
       flg_set_BrakeNotchNum_changed = true;
+      break;
+    case EE_MC_NOTCH_BVE:
+      flgSyncMascon = true;  //シナリオ開始時のノッチ数転送。次のBVE電文でマスコンノッチを取り込む
       break;
     case EE_AUTO_NOTCH_ADJUST:
       //開始時または変更時にフラグをtrue　AutoNotch内でフラグ解除
@@ -1307,7 +1320,25 @@ void read_Break_Setting(void) {
 //マスコンノッチが前回と異なるとき
 void sendMasconKeys() {
   static int8_t notch_mc_latch = notch_mc;
+  if (notch_mc_sync_req) {  //BVEの現在のマスコンノッチを基準にする(差分のキーをBVEへ送り手元に合わせる)
+    notch_mc_latch = notch_mc_sync_value;
+    notch_mc_sync_req = false;
+  }
   if (notch_mc != notch_mc_latch) {
+#ifdef DEBUG_MC
+    if (usbWritable()) {
+      Serial.print("MC t=");
+      Serial.print(millis());
+      Serial.print(" ");
+      Serial.print((int)notch_mc_latch);
+      Serial.print(">");
+      Serial.print((int)notch_mc);
+      Serial.print(" IO=");
+      Serial.print((unsigned int)ioexp_1_AB, HEX);
+      Serial.print(" BVE=");
+      Serial.println((int)modeBVE);
+    }
+#endif
     if (modeBVE) {
       uint8_t d = abs(notch_mc - notch_mc_latch);
       if (notch_mc >= 0 && notch_mc_latch >= 0) {
@@ -1338,6 +1369,18 @@ void sendMasconKeys() {
 //ブレーキノッチ(角度)が前回と異なるとき
 void sendBrakeKeys(String &str) {
   if (notch_brk != notch_brk_latch || strcmp(notch_brk_name, notch_brk_name_latch) != 0) {
+#ifdef DEBUG_MC
+    if (usbWritable()) {
+      Serial.print("BK t=");
+      Serial.print(millis());
+      Serial.print(" ");
+      Serial.print((int)notch_brk_latch);
+      Serial.print(">");
+      Serial.print((int)notch_brk);
+      Serial.print(" ");
+      Serial.println(notch_brk_name);
+    }
+#endif
     //ブレーキノッチ(非常を除く) 戻し:','(TS185:'K') ブレーキ:'.'(TS185:'L')
     if (modeBVE && notch_brk < (set_BrakeNotchNum + 1)) {
       uint8_t d = abs(notch_brk - notch_brk_latch);
@@ -1854,6 +1897,18 @@ void send_Serial1(String &str) {
 
 //ノッチ自動調整 BVEからの入力に対して現在状態の比較を行い、ラッチに格納することでメインループで自動的に修正する
 void AutoNotch(String &str) {
+  //マスコンノッチ(力行/抑速)の取り込み: 自動ノッチ合わせ有効時、1回だけ
+  //※常時は行わない(ATSの力行カット等でBVE側が変化したときに取り合いになるため)
+  if (flgSyncMascon && Auto_Notch_Adjust != 0 && str.length() > MSG_NOTCH_MARK && str.charAt(MSG_NOTCH_MARK) == 'B') {
+    char pf = str.charAt(MSG_POWER_PREFIX);
+    char dg = str.charAt(MSG_POWER_DIGIT);
+    if ((pf == 'N' || pf == 'P' || pf == 'H') && dg >= '0' && dg <= '9') {
+      int8_t v = dg - '0';
+      notch_mc_sync_value = (pf == 'H') ? -v : (pf == 'P' ? v : 0);
+      notch_mc_sync_req = true;
+      flgSyncMascon = false;
+    }
+  }
   if (str.length() > 49 && (Auto_Notch_Adjust == 1 || (Auto_Notch_Adjust == 2 && flgFirstSend)) && !autoair_dir_mask) {
     if (str.charAt(MSG_NOTCH_MARK) == 'B') {
       switch (str.charAt(MSG_DIR)) {
